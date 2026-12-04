@@ -1,0 +1,5 @@
+
+*.pt
+.env
+browser_profile/
+__pycache__/

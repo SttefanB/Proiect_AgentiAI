@@ -1,0 +1,123 @@
+{
+  "3\u251c\u04273 grid selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "3\u251c\u04273 jigsaw-swap selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "alignment sliders": {
+    "precision": 1.0,
+    "recall": 0.9866666666666667,
+    "f1-score": 0.9932885906040269,
+    "support": 75.0
+  },
+  "arithmetic\u0442\u0410\u0420character CAPTCHA": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "arithmetic\u0442\u0410\u0420selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "brightness discrimination": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "classic character CAPTCHA": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "color discrimination": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "distorted\u0442\u0410\u0420word CAPTCHA": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "full-image grid selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "geometric\u0442\u0410\u0420shape recognition": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "hollow\u0442\u0410\u0420pattern recognition": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "inverted\u0442\u0410\u0420letter selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "rotated\u0442\u0410\u0420letter selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "rotation\u0442\u0410\u0420block": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 150.0
+  },
+  "sequential\u0442\u0410\u0420letter ordering": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "sliding\u0442\u0410\u0420block": {
+    "precision": 0.9933774834437086,
+    "recall": 1.0,
+    "f1-score": 0.9966777408637874,
+    "support": 150.0
+  },
+  "vowel selection": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1-score": 1.0,
+    "support": 75.0
+  },
+  "accuracy": 0.9993333333333333,
+  "macro avg": {
+    "precision": 0.9996320824135394,
+    "recall": 0.9992592592592592,
+    "f1-score": 0.9994425739704342,
+    "support": 1500.0
+  },
+  "weighted avg": {
+    "precision": 0.9993377483443708,
+    "recall": 0.9993333333333333,
+    "f1-score": 0.99933220361658,
+    "support": 1500.0
+  }
+}
