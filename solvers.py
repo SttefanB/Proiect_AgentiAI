@@ -1,7 +1,9 @@
 # solvers.py
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from vlm_client import VLMClient
 
@@ -11,28 +13,144 @@ except ImportError:
     def preprocess_for_ocr(img: Image.Image) -> Image.Image:
         return img.convert("RGB")
 
+DEBUG_DIR = Path("debug_runs")
+DEBUG_DIR.mkdir(exist_ok=True)
 
-def annotate_3x3_grid(img: Image.Image) -> Image.Image:
-    """Deseneaza linii 3x3 si etichete clare 1..9 pe imagine (Set-of-Mark)."""
+
+def _get_font(size: int = 20):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def annotate_grid(img: Image.Image, rows: int = 3, cols: int = 3) -> Image.Image:
+    """Deseneaza linii si etichete mari 1..(rows*cols) pe orice grila (3x3, 4x4, etc.)."""
     annotated = img.convert("RGB").copy()
     draw = ImageDraw.Draw(annotated)
     w, h = annotated.size
-    cw, ch = w / 3.0, h / 3.0
+    cw, ch = w / float(cols), h / float(rows)
+    font = _get_font(max(16, int(min(cw, ch) * 0.22)))
 
-    # Linii de separare
-    for i in (1, 2):
-        draw.line([(int(i * cw), 0), (int(i * cw), h)], fill=(255, 255, 0), width=3)
-        draw.line([(0, int(i * ch)), (w, int(i * ch))], fill=(255, 255, 0), width=3)
+    for c in range(1, cols):
+        draw.line([(int(c * cw), 0), (int(c * cw), h)], fill=(255, 255, 0), width=3)
+    for r in range(1, rows):
+        draw.line([(0, int(r * ch)), (w, int(r * ch))], fill=(255, 255, 0), width=3)
 
-    # Etichete 1..9 in coltul stanga-sus al fiecarei celule
     idx = 1
-    for r in range(3):
-        for c in range(3):
+    for r in range(rows):
+        for c in range(cols):
             x0, y0 = int(c * cw) + 4, int(r * ch) + 4
-            draw.rectangle([x0, y0, x0 + 26, y0 + 26], fill=(0, 0, 0), outline=(255, 255, 0), width=2)
-            draw.text((x0 + 8, y0 + 6), str(idx), fill=(255, 255, 0))
+            box_w = 34 if idx >= 10 else 26
+            draw.rectangle([x0, y0, x0 + box_w, y0 + 28], fill=(0, 0, 0), outline=(255, 255, 0), width=2)
+            draw.text((x0 + 6, y0 + 3), str(idx), fill=(255, 255, 0), font=font)
             idx += 1
     return annotated
+
+
+def _crop_grid_tiles(img: Image.Image, rows: int = 3, cols: int = 3) -> list[tuple[int, Image.Image]]:
+    """Imparte orice grila (3x3, 4x4, etc.) in imagini individuale numerotate 1..(rows*cols)."""
+    w, h = img.size
+    cw, ch = w / float(cols), h / float(rows)
+    tiles = []
+    idx = 1
+    for r in range(rows):
+        for c in range(cols):
+            box = (int(c * cw), int(r * ch), int((c + 1) * cw), int((r + 1) * ch))
+            tiles.append((idx, img.crop(box)))
+            idx += 1
+    return tiles
+
+
+def _denoise_if_noisy(tile_img: Image.Image, threshold: float = 10.0) -> Image.Image:
+    """Detecteaza zgomotul adversarial de pe un tile si il curata cu OpenCV."""
+    arr = np.array(tile_img.convert("RGB"))
+    med = cv2.medianBlur(arr, 3)
+    noise_score = float(np.mean(np.abs(arr.astype(np.float32) - med.astype(np.float32))))
+    if noise_score > threshold:
+        cleaned = cv2.fastNlMeansDenoisingColored(arr, None, 12, 12, 7, 21)
+        return Image.fromarray(cleaned)
+    return tile_img
+
+
+def solve_click(
+    img: Image.Image,
+    label: str,
+    instruction: str,
+    vlm: VLMClient,
+    grid_size: tuple[int, int] | None = None,
+) -> dict:
+    """Solver pentru grile 3x3 / 4x4 (per-tile sau Set-of-Mark) si click pe coordonate."""
+    rows, cols = grid_size if grid_size else (3, 3)
+
+    # 1. Grila 3x3 cu 9 poze independente -> descriere oarba in paralel + potrivire pe text
+    if label == "3x3 grid selection" and rows == 3 and cols == 3:
+        tiles = _crop_grid_tiles(img, rows=3, cols=3)
+
+        def describe_tile(item: tuple[int, Image.Image]) -> tuple[int, str]:
+            idx, tile_img = item
+            clean_tile = _denoise_if_noisy(tile_img)
+            prompt = (
+                "Describe concisely in 1-2 sentences all visible objects, vehicles, people, "
+                "structures, and street elements in this image. Include partially visible "
+                "objects in the background, corners, or edges, without inventing things that are not there. "
+                'Return ONLY valid JSON: {"scene": "<description>"}'
+            )
+            res = vlm.ask_image(clean_tile, prompt, max_tokens=90)
+            return idx, str(res.get("scene") or res.get("raw", ""))
+
+        with ThreadPoolExecutor(max_workers=9) as pool:
+            descriptions = dict(pool.map(describe_tile, tiles))
+
+        desc_block = "\n".join(f"{i}: {descriptions[i]}" for i in range(1, 10))
+        match_prompt = (
+            f"CAPTCHA instruction: {instruction}\n\n"
+            f"Descriptions of the 9 grid tiles:\n{desc_block}\n\n"
+            "Select all tile numbers (1 to 9) whose description mentions the requested target "
+            "(including partially visible, background, or corner mentions). "
+            "Be strict about object categories (e.g. a bus, motorcycle, or fire hydrant is NOT a car).\n"
+            'Return ONLY valid JSON: {"cells": [<int>]}'
+        )
+        match_res = vlm.ask_text(match_prompt, max_tokens=80)
+        raw_cells = match_res.get("cells", [])
+        cells = [int(c) for c in raw_cells if str(c).isdigit() and 1 <= int(c) <= 9]
+        return {"cells": sorted(set(cells)), "rows": 3, "cols": 3, "per_cell": descriptions}
+
+    # 2. Orice grila full-image sau 4x4 (ex: Stop Signs) -> verificare paralela pe fiecare patrat
+    if grid_size is not None or "3x3" in label or "grid" in label:
+        total = rows * cols
+        tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
+
+        def check_part(item: tuple[int, Image.Image]) -> tuple[int, dict]:
+            idx, tile_img = item
+            prompt = (
+                f"CAPTCHA instruction: {instruction}\n"
+                "You are inspecting ONE square tile from a CAPTCHA grid.\n"
+                "Does this tile show ANY part of the requested object (red sign board, letters, colored border, or target object)?\n"
+                "Ignore small blue checkmark icons in the corner, sky, houses, trees, or plain poles.\n"
+                'Return ONLY valid JSON: {"what": "<3-5 words>", "contains_target": true/false}'
+            )
+            res = vlm.ask_image(tile_img, prompt, max_tokens=70)
+            return idx, res
+
+        with ThreadPoolExecutor(max_workers=min(16, total)) as pool:
+            results = dict(pool.map(check_part, tiles))
+
+        cells = [
+            idx for idx in range(1, total + 1)
+            if str(results[idx].get("contains_target", False)).lower() == "true"
+        ]
+        return {"cells": cells, "rows": rows, "cols": cols, "per_cell": results}
+    
+    # 3. Click pe coordonate libere (litere, forme, culori, ordine)
+    w, h = img.size
+    prompt = (
+        f"CAPTCHA type: {label}. Instruction: {instruction}\n"
+        f"Image dimensions: width={w}, height={h}. "
+        "Locate the target elements to click in the required order and give their center pixel coordinates (x, y). "
+        'Return ONLY valid JSON: {"points": [[<x>, <y>]]}'
+    )
+    return vlm.ask_image(img, prompt, max_tokens=300)
 
 
 def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
@@ -83,86 +201,6 @@ def solve_rotate(img: Image.Image, vlm: VLMClient) -> dict:
         'Return ONLY valid JSON matching schema: {"angle_deg": <int>, "slider_ratio": <float>}'
     )
     return vlm.ask_image(img, prompt)
-
-
-from concurrent.futures import ThreadPoolExecutor
-
-
-def _crop_3x3_tiles(img: Image.Image) -> list[tuple[int, Image.Image]]:
-    """Imparte imaginea 3x3 in 9 imagini individuale numerotate 1..9."""
-    w, h = img.size
-    cw, ch = w / 3.0, h / 3.0
-    tiles = []
-    idx = 1
-    for r in range(3):
-        for c in range(3):
-            box = (int(c * cw), int(r * ch), int((c + 1) * cw), int((r + 1) * ch))
-            tiles.append((idx, img.crop(box)))
-            idx += 1
-    return tiles
-
-def _denoise_if_noisy(tile_img: Image.Image, threshold: float = 10.0) -> Image.Image:
-    """Detecteaza zgomotul adversarial de pe un tile si il curata cu OpenCV."""
-    arr = np.array(tile_img.convert("RGB"))
-    med = cv2.medianBlur(arr, 3)
-    noise_score = float(np.mean(np.abs(arr.astype(np.float32) - med.astype(np.float32))))
-    if noise_score > threshold:
-        cleaned = cv2.fastNlMeansDenoisingColored(arr, None, 12, 12, 7, 21)
-        return Image.fromarray(cleaned)
-    return tile_img
-
-def solve_click(img: Image.Image, label: str, instruction: str, vlm: VLMClient) -> dict:
-    """Solver pentru grid-uri 3x3 (per-tile paralel / SoM) si click pe coordonate."""
-    # 1. 3x3 cu 9 poze independente -> decupam fiecare celula si verificam in paralel
-    if label == "3x3 grid selection":
-        tiles = _crop_3x3_tiles(img)
-
-        def check_tile(item: tuple[int, Image.Image]) -> tuple[int, dict]:
-            idx, tile_img = item
-            clean_tile = _denoise_if_noisy(tile_img)
-            prompt = (
-                f"Task: {instruction}\n"
-                "You are looking at ONE single cropped square from that grid.\n"
-                "Step 1: List ALL objects and vehicles visible in foreground, background, corners, "
-                "behind other objects, or at the bottom edge (ignore noise/grain).\n"
-                "Step 2: Set match=true if ANY part of the requested target is present — "
-                "even if partially obscured, small, in the background, or noisy. "
-                "Note: a bus, motorcycle, or fire hydrant is NOT a car.\n"
-                'Return ONLY valid JSON with objects BEFORE match: '
-                '{"objects": "<short list>", "match": true/false}'
-            )
-            res = vlm.ask_image(clean_tile, prompt, max_tokens=100)
-            return idx, res
-
-        with ThreadPoolExecutor(max_workers=9) as pool:
-            results = dict(pool.map(check_tile, tiles))
-
-        cells = [
-            idx for idx in range(1, 10)
-            if str(results[idx].get("match", False)).lower() == "true"
-        ]
-        return {"cells": cells, "per_cell": results}
-
-    # 2. Full-image grid (o singura poza mare impartita in 3x3) -> Set-of-Mark cu context global
-    if "3x3" in label or "grid" in label:
-        marked = annotate_3x3_grid(img)
-        prompt = (
-            f"Instruction: {instruction}\n"
-            "The image is a 3x3 grid with yellow cell numbers 1 to 9.\n"
-            "Check every cell carefully, including background and partially visible parts of the target.\n"
-            'Return ONLY valid JSON: {"cells_desc": {"1": "<short>", ..., "9": "<short>"}, "cells": [<int>]}'
-        )
-        return vlm.ask_image(marked, prompt, max_tokens=450)
-
-    # 3. Celelalte clase de click (litere, forme, culori, ordine) -> coordonate (x, y)
-    w, h = img.size
-    prompt = (
-        f"CAPTCHA type: {label}. Instruction: {instruction}\n"
-        f"Image dimensions: width={w}, height={h}. "
-        "Locate the target elements to click in the required order and give their center pixel coordinates (x, y). "
-        'Return ONLY valid JSON: {"points": [[<x>, <y>]]}'
-    )
-    return vlm.ask_image(img, prompt, max_tokens=300)
 
 
 def solve_text_only(page_text: str, vlm: VLMClient) -> dict:

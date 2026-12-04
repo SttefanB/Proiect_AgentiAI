@@ -1,5 +1,6 @@
 # main.py
 import json
+import re
 import sys
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -13,7 +14,6 @@ DEBUG_DIR.mkdir(exist_ok=True)
 
 
 def find_weights() -> Path:
-    """Cauta automat modelul robust in folderele proiectului."""
     candidates = [
         Path("artifacts_robust/captcha_classifier_robust.pt"),
         Path("artifacts/captcha_classifier_robust.pt"),
@@ -22,13 +22,11 @@ def find_weights() -> Path:
     for p in candidates:
         if p.exists():
             return p
-    raise FileNotFoundError(
-        "Nu am gasit captcha_classifier_robust.pt in artifacts_robust/ sau artifacts/."
-    )
+    raise FileNotFoundError("Nu am gasit captcha_classifier_robust.pt.")
 
 
 def extract_dom_elements(page) -> list[dict]:
-    """Extrage elementele interactive vizibile (inclusiv checkbox-uri, link-uri, butoane, iframe-uri)."""
+    """Extrage elementele interactive vizibile (cu coordonate exacte in viewport)."""
     js = """
     () => {
       const selectors = 'img, canvas, input, textarea, button, a, label, [role="button"], [role="checkbox"], [role="slider"], iframe';
@@ -71,6 +69,20 @@ def extract_dom_elements(page) -> list[dict]:
         return []
 
 
+def try_click_submit_dom(page) -> bool:
+    """Apasa butonul Verify/Submit direct prin DOM (cu scroll automat daca e sub ecran)."""
+    pattern = re.compile(r"^\s*(verify|submit|check|next|skip|continue)\s*$", re.I)
+    try:
+        btn = page.get_by_role("button", name=pattern).first
+        if btn.count() > 0:
+            btn.scroll_into_view_if_needed(timeout=2000)
+            btn.click(timeout=3000)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def decide_page_action(
     img: Image.Image,
     page_text: str,
@@ -78,36 +90,43 @@ def decide_page_action(
     history: list[str],
     vlm: VLMClient,
 ) -> dict:
-    """Analizeaza ecranul curent si decide ce actiune trebuie facuta acum."""
+    """Decide urmatorul pas in bucla multi-nivel (click UI, scroll, solve CAPTCHA, wait, done)."""
     w, h = img.size
     dom_str = json.dumps(dom_elements, ensure_ascii=False)
-    hist_str = "\n".join(history[-5:]) if history else "None"
+    hist_str = "\n".join(history[-6:]) if history else "None"
 
     prompt = (
-        f"You are an autonomous web agent trying to pass a CAPTCHA on a webpage ({w}x{h} px).\n"
+        f"You are an autonomous web agent solving a SEQUENCE of CAPTCHA levels on a website ({w}x{h} px).\n"
+        "IMPORTANT: Passing ONE level will load the NEXT level. Keep going until ALL levels are finished.\n"
+        "IGNORE sidebar/banner advertisements (e.g., Grade/Pre-K ads on the right side).\n\n"
         f"RECENT ACTIONS:\n{hist_str}\n\n"
-        f"VISIBLE PAGE TEXT:\n{page_text[:800]}\n\n"
-        f"INTERACTIVE DOM ELEMENTS (bbox=[x1,y1,x2,y2], center=[cx,cy]):\n{dom_str[:2800]}\n\n"
+        f"VISIBLE PAGE TEXT:\n{page_text[:900]}\n\n"
+        f"INTERACTIVE DOM ELEMENTS:\n{dom_str[:2800]}\n\n"
         "Choose ONE next action:\n"
-        '- "done": CAPTCHA is already passed (success message, green checkmark with no active challenge, or target page unlocked).\n'
-        '- "wait": page or CAPTCHA is currently loading (spinner / blank box).\n'
-        '- "click_ui": need to click a UI element first (e.g. cookie popup, "I am not a robot" checkbox, "Start"/"Begin"/"Continue"/"Verify" button, or a CAPTCHA trigger) before a puzzle appears.\n'
-        '- "solve_captcha": an actual CAPTCHA puzzle/challenge is visible right now (text image, 3x3 grid, slider, rotation, click-objects, or text question).\n\n'
-        "Return ONLY valid JSON with these keys:\n"
+        '- "done": ONLY if the entire multi-level challenge/game is 100% finished (final victory/completion page and no more CAPTCHA levels exist).\n'
+        '- "wait": a transition, animation, or spinner is loading the next level.\n'
+        '- "scroll_down": the CAPTCHA grid or the Verify/Submit button is partially cut off at the bottom of the screen.\n'
+        '- "scroll_up": the top of the CAPTCHA or its instruction is cut off at the top of the screen.\n'
+        '- "click_ui": need to click a UI button/checkbox (e.g., "I\'m not a robot" checkbox, "Verify", "Submit", "Next", "Skip", "Continue", or cookie consent).\n'
+        '- "solve_captcha": an active CAPTCHA challenge is fully visible right now and needs solving.\n\n'
+        "Return ONLY valid JSON:\n"
         "{\n"
-        '  "action": "done" | "wait" | "click_ui" | "solve_captcha",\n'
+        '  "action": "done" | "wait" | "scroll_down" | "scroll_up" | "click_ui" | "solve_captcha",\n'
+        '  "level_info": "<e.g. Level 2: Stop Signs>",\n'
         '  "reason": "<short>",\n'
-        '  "click_point": [x, y] or null,              // required if action=="click_ui"\n'
-        '  "is_text_only": true/false,                 // true ONLY for pure-text CAPTCHA with no image\n'
-        '  "instruction": "<exact challenge text>",    // required if action=="solve_captcha"\n'
-        '  "captcha_bbox": [x1, y1, x2, y2] or null,   // ONLY the image/grid/puzzle box\n'
-        '  "input_point": [x, y] or null,              // text input center if typing is needed\n'
-        '  "slider_handle": [x, y] or null,            // draggable knob center for slider/rotate\n'
-        '  "slider_track_width": <int> or null,        // slider track width in px\n'
-        '  "submit_point": [x, y] or null              // Verify/Submit button center\n'
+        '  "click_point": [x, y] or null,              // for click_ui\n'
+        '  "is_text_only": true/false,                 // true ONLY for pure-text CAPTCHA\n'
+        '  "instruction": "<exact challenge text>",    // for solve_captcha\n'
+        '  "captcha_bbox": [x1, y1, x2, y2] or null,   // STRICTLY the photo/grid squares ONLY — EXCLUDE the blue instruction banner at the top and buttons at the bottom\n'
+        '  "grid_rows": <int> or null,                 // e.g. 3 or 4 if it is a square grid, else null\n'
+        '  "grid_cols": <int> or null,                 // e.g. 3 or 4 if it is a square grid, else null\n'
+        '  "input_point": [x, y] or null,\n'
+        '  "slider_handle": [x, y] or null,\n'
+        '  "slider_track_width": <int> or null,\n'
+        '  "submit_point": [x, y] or null              // Verify/Submit button center if currently visible\n'
         "}"
     )
-    return vlm.ask_image(img, prompt, max_tokens=400)
+    return vlm.ask_image(img, prompt, max_tokens=420)
 
 
 def save_debug_overlay(
@@ -117,7 +136,6 @@ def save_debug_overlay(
     clicks: list[tuple[float, float]] | None = None,
     drag_line: tuple[float, float, float, float] | None = None,
 ) -> None:
-    """Salveaza o imagine cu chenarul si click-urile marcate ca sa verifici precizia."""
     vis = img.copy()
     draw = ImageDraw.Draw(vis)
     if bbox:
@@ -130,18 +148,16 @@ def save_debug_overlay(
     if drag_line:
         x1, y1, x2, y2 = drag_line
         draw.line([(x1, y1), (x2, y2)], fill=(0, 180, 255), width=4)
-        draw.ellipse([x1 - 6, y1 - 6, x1 + 6, y1 + 6], fill=(0, 255, 0))
-        draw.ellipse([x2 - 6, y2 - 6, x2 + 6, y2 + 6], fill=(255, 0, 0))
     vis.save(DEBUG_DIR / f"step_{step}_overlay.png")
 
 
-def cell_to_page_xy(cell_idx: int, bbox: list[int]) -> tuple[float, float]:
-    """Converteste celula 1..9 dintr-un grid 3x3 in coordonate (x, y) pe pagina."""
+def cell_to_page_xy(cell_idx: int, bbox: list[int], rows: int = 3, cols: int = 3) -> tuple[float, float]:
+    """Converteste celula 1..(rows*cols) in coordonate (x, y) pe pagina."""
     x1, y1, x2, y2 = bbox
-    cw = (x2 - x1) / 3.0
-    ch = (y2 - y1) / 3.0
-    row = (cell_idx - 1) // 3
-    col = (cell_idx - 1) % 3
+    cw = (x2 - x1) / float(cols)
+    ch = (y2 - y1) / float(rows)
+    row = (cell_idx - 1) // cols
+    col = (cell_idx - 1) % cols
     return x1 + (col + 0.5) * cw, y1 + (row + 0.5) * ch
 
 
@@ -152,7 +168,6 @@ def execute_captcha_solution(
     decision: dict,
     result: dict,
 ) -> str:
-    """Executa click-urile / tastarea / drag-ul pentru CAPTCHA si returneaza un rezumat pentru istoric."""
     agent = result["prediction"]["agent"]
     sol = result["solution"]
     bbox = decision.get("captcha_bbox")
@@ -160,12 +175,12 @@ def execute_captcha_solution(
 
     clicks_log: list[tuple[float, float]] = []
     drag_log = None
-    summary = f"solved {result['prediction']['label']} via {agent}"
+    summary = f"{decision.get('level_info', '')} ({result['prediction']['label']} via {agent})"
 
     if agent in ("normal", "text"):
         answer = str(sol.get("answer", "")).strip()
         if not answer:
-            return "failed: empty text answer"
+            return summary + " -> empty answer"
         pt = decision.get("input_point")
         x, y = (float(pt[0]), float(pt[1])) if pt else (None, None)
         if x is not None:
@@ -175,19 +190,23 @@ def execute_captcha_solution(
         summary += f" -> typed '{answer}'"
 
     elif agent == "click" and bbox:
+        rows = int(sol.get("rows") or decision.get("grid_rows") or 3)
+        cols = int(sol.get("cols") or decision.get("grid_cols") or 3)
+        total = rows * cols
+
         if "cells" in sol:
             for c in sol["cells"]:
-                if isinstance(c, int) and 1 <= c <= 9:
-                    clicks_log.append(cell_to_page_xy(c, bbox))
+                if isinstance(c, int) and 1 <= c <= total:
+                    clicks_log.append(cell_to_page_xy(c, bbox, rows=rows, cols=cols))
         elif "points" in sol:
             x1, y1 = float(bbox[0]), float(bbox[1])
             for pt in sol["points"]:
                 if isinstance(pt, (list, tuple)) and len(pt) == 2:
                     clicks_log.append((x1 + float(pt[0]), y1 + float(pt[1])))
 
-        print(f"  [Action] Click pe {len(clicks_log)} puncte: {[(round(x), round(y)) for x, y in clicks_log]}")
-        nav.click_points(clicks_log, delay_ms=300)
-        summary += f" -> clicked {len(clicks_log)} targets"
+        print(f"  [Action] Click pe {len(clicks_log)} puncte ({rows}x{cols}): {[(round(x), round(y)) for x, y in clicks_log]}")
+        nav.click_points(clicks_log, delay_ms=250)
+        summary += f" -> clicked {len(clicks_log)} cells"
 
     elif agent == "slider":
         handle = decision.get("slider_handle")
@@ -218,13 +237,19 @@ def execute_captcha_solution(
         sx, sy = float(submit_pt[0]), float(submit_pt[1])
         clicks_log.append((sx, sy))
         print(f"  [Action] Click Submit/Verify la ({sx:.0f}, {sy:.0f})")
-        nav.click(sx, sy, delay_ms=800)
+        nav.click(sx, sy, delay_ms=900)
+    elif try_click_submit_dom(nav.page):
+        print("  [Action] Click automat pe Verify/Submit din DOM (cu scroll)")
+        nav.page.wait_for_timeout(900)
 
     save_debug_overlay(full_img, step, bbox=bbox, clicks=clicks_log, drag_line=drag_log)
     return summary
 
 
-def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
+def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
     weights_path = find_weights()
     print(f"[*] Incarc clasificatorul din: {weights_path}")
     orch = CaptchaOrchestrator(weights_path=weights_path)
@@ -232,9 +257,11 @@ def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
     nav.start()
 
     history: list[str] = []
+    done_streak = 0  # Cere 2 confirmari consecutive ca sa nu se opreasca intre doua niveluri
+
     try:
         print(f"[*] Deschid URL: {url}")
-        nav.goto(url, wait_ms=2000)
+        nav.goto(url, wait_ms=2500)
 
         for step in range(1, max_steps + 1):
             print(f"\n================ PASUL {step}/{max_steps} ================")
@@ -244,15 +271,34 @@ def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
 
             decision = decide_page_action(full_img, page_text, dom_elements, history, orch.vlm)
             action = str(decision.get("action", "")).lower()
-            print(f"  [Decizie] {action} | motiv: {decision.get('reason')}")
+            print(f"  [Decizie] {action} | {decision.get('level_info')} | motiv: {decision.get('reason')}")
 
             if action == "done":
-                print("[+] Agentul a trecut de CAPTCHA!")
-                return True
+                done_streak += 1
+                if done_streak >= 2:
+                    print("[+] Nu mai exista niciun CAPTCHA activ — toate nivelurile au fost trecute!")
+                    return True
+                print("  [*] Astept 2s sa verific daca se incarca un nivel nou...")
+                nav.page.wait_for_timeout(2000)
+                continue
+
+            done_streak = 0
 
             if action == "wait":
                 nav.page.wait_for_timeout(2000)
-                history.append(f"Step {step}: waited for loading")
+                history.append(f"Step {step}: waited")
+                continue
+
+            if action == "scroll_down":
+                print("  [Action] Scroll in jos pentru a vedea toata provocarea / butonul Verify")
+                nav.scroll(300)
+                history.append(f"Step {step}: scrolled down")
+                continue
+
+            if action == "scroll_up":
+                print("  [Action] Scroll in sus")
+                nav.scroll(-300)
+                history.append(f"Step {step}: scrolled up")
                 continue
 
             if action == "click_ui":
@@ -261,10 +307,8 @@ def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
                     x, y = float(pt[0]), float(pt[1])
                     print(f"  [Action] Click UI la ({x:.0f}, {y:.0f})")
                     save_debug_overlay(full_img, step, clicks=[(x, y)])
-                    nav.click(x, y, delay_ms=1200)
-                    history.append(f"Step {step}: clicked UI at ({int(x)}, {int(y)}) - {decision.get('reason')}")
-                else:
-                    history.append(f"Step {step}: click_ui without coordinates")
+                    nav.click(x, y, delay_ms=1400)
+                    history.append(f"Step {step}: clicked UI ({int(x)}, {int(y)}) - {decision.get('reason')}")
                 continue
 
             if action == "solve_captcha":
@@ -278,23 +322,27 @@ def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
                         captcha_img = full_img.crop((x1, y1, x2, y2))
                         captcha_img.save(DEBUG_DIR / f"step_{step}_crop.png")
 
+                gr, gc = decision.get("grid_rows"), decision.get("grid_cols")
+                grid_size = (int(gr), int(gc)) if gr and gc else None
+
                 result = orch.dispatch(
                     img=captcha_img,
                     instruction=decision.get("instruction", ""),
                     page_text=page_text,
+                    grid_size=grid_size,
                 )
                 print("  [Predict]", result["prediction"])
                 print("  [Solve]  ", result["solution"])
 
                 summary = execute_captcha_solution(nav, full_img, step, decision, result)
                 history.append(f"Step {step}: {summary}")
-                nav.page.wait_for_timeout(1500)
+                nav.page.wait_for_timeout(1800)
                 continue
 
             print("  [!] Actiune necunoscuta:", decision)
             nav.page.wait_for_timeout(1000)
 
-        print("[-] S-a atins numarul maxim de pasi fara confirmare 'done'.")
+        print("[-] S-a atins limita maxima de pasi.")
         return False
     finally:
         input("\nApasa Enter pentru a inchide browserul...")
@@ -303,6 +351,6 @@ def run_agent(url: str, max_steps: int = 10, headless: bool = False) -> bool:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print('Utilizare: python main.py "https://link-ul-cu-captcha"')
+        print('Utilizare: python main.py "https://neal.fun/not-a-robot"')
         sys.exit(1)
     run_agent(sys.argv[1])

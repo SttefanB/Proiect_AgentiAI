@@ -25,20 +25,24 @@ class CaptchaOrchestrator:
         instruction: str = "",
         page_text: str = "",
         piece_img: Image.Image | None = None,
+        grid_size: tuple[int, int] | None = None,
     ) -> dict:
-        # 1. Cazul pur text (0 imagini)
         if img is None:
             return {
                 "prediction": {"label": "text-only", "confidence": 1.0, "agent": "text"},
                 "solution": solve_text_only(page_text, self.vlm),
             }
 
-        # 2. Clasificare cu ConvNeXt-Tiny robust
         pred = self.classifier.predict(img)
         agent = pred["agent"]
         label = pred["label"]
 
-        # 3. Rutare catre solverul specializat
+        # Daca pagina are explicit o grila NxM (ex: 4x4), rutam sigur in solve_click
+        if grid_size is not None and grid_size[0] >= 2 and grid_size[1] >= 2:
+            solution = solve_click(img, label, instruction, self.vlm, grid_size=grid_size)
+            pred["agent"] = "click"
+            return {"prediction": pred, "solution": solution}
+
         if agent == "normal":
             solution = solve_normal(img, label, self.vlm)
         elif agent == "slider":
@@ -49,7 +53,7 @@ class CaptchaOrchestrator:
         elif agent == "rotate":
             solution = solve_rotate(img, self.vlm)
         elif agent == "click":
-            solution = solve_click(img, label, instruction, self.vlm)
+            solution = solve_click(img, label, instruction, self.vlm, grid_size=grid_size)
         else:
             solution = {"error": f"Unknown agent for label '{label}'"}
 
