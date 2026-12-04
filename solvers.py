@@ -191,49 +191,35 @@ _CONFUSABLE = {
 }
 
 
-def _expand_candidates(ranked: list[str], answers: list[str], limit: int = 40) -> list[str]:
-    """Adauga variante pentru literele nesigure, pornind de la cea mai buna citire.
+def _rank_by_votes(answers: list[str], length: int, limit: int = 30) -> list[str]:
+    """Voteaza fiecare pozitie separat si intoarce combinatiile in ordinea probabilitatii."""
+    same_len = [a for a in answers if len(a) == length]
+    beams: list[tuple[str, float]] = [("", 1.0)]
+    for i in range(length):
+        votes: dict[str, float] = {}
+        for a in same_len:
+            votes[a[i]] = votes.get(a[i], 0.0) + 1.0
+        # Caracterele usor de confundat primesc un vot mic, chiar daca nicio citire nu le-a vazut
+        weights = dict(votes)
+        for ch, v in votes.items():
+            for rank, alt in enumerate(_CONFUSABLE.get(ch, "")):
+                weights[alt] = weights.get(alt, 0.0) + 0.3 * v / (rank + 1)
+        total = sum(weights.values())
+        beams = [(t + ch, p * w / total) for t, p in beams for ch, w in weights.items()]
+        beams = sorted(beams, key=lambda x: -x[1])[:limit * 5]
+    return [t for t, _ in beams[:limit]]
 
-    O pozitie e nesigura daca citirile VLM-ului nu sunt de acord acolo; alternativele vin intai din
-    citirile insesi, apoi din tabelul de caractere usor de confundat (ex: O <-> D).
+
+def solve_normal(
+    img: Image.Image,
+    label: str,
+    vlm: VLMClient,
+    frames: list[Image.Image] | None = None,
+) -> dict:
+    """Solver pentru text distorsionat si aritmetica.
+
+    frames: cadre ale aceluiasi CAPTCHA animat; fiecare deformeaza altfel literele, deci le votam impreuna.
     """
-    base = ranked[0]
-    same_len = [a for a in answers if len(a) == len(base)]
-
-    # Pentru fiecare pozitie: literele vazute de celelalte citiri si cat de des au contrazis baza
-    seen_alts: list[list[str]] = []
-    disagreement: list[int] = []
-    for i, ch in enumerate(base):
-        others = [a[i] for a in same_len if a[i].upper() != ch.upper()]
-        by_votes = sorted(dict.fromkeys(others), key=lambda c: -others.count(c))
-        seen_alts.append(by_votes)
-        disagreement.append(len(others))
-
-    def swap(text: str, i: int, alt: str) -> str:
-        return text[:i] + (alt.lower() if text[i].islower() else alt) + text[i + 1:]
-
-    positions = sorted(range(len(base)), key=lambda i: -disagreement[i])  # cele mai nesigure intai
-    out = list(ranked[:1])
-
-    # 1. O singura litera inlocuita cu ce au vazut celelalte citiri
-    for i in positions:
-        out += [swap(base, i, alt) for alt in seen_alts[i]]
-    # 2. Restul citirilor brute
-    out += ranked[1:]
-    # 3. O singura litera inlocuita cu un caracter usor de confundat (prima alternativa peste tot, apoi a doua...)
-    table = [_CONFUSABLE.get(ch.upper(), "") for ch in base]
-    for rank in range(max((len(t) for t in table), default=0)):
-        out += [swap(base, i, table[i][rank]) for i in positions if rank < len(table[i])]
-    # 4. Doua litere inlocuite simultan cu ce au vazut celelalte citiri
-    for n, i in enumerate(positions):
-        for j in positions[n + 1:]:
-            out += [swap(swap(base, i, a), j, b) for a in seen_alts[i] for b in seen_alts[j]]
-
-    return list(dict.fromkeys(out))[:limit]
-
-
-def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
-    """Solver dedicat pentru classic character, distorted-word si arithmetic-character."""
     if "arithmetic" in label:
         prompt = (
             "Read the math expression in this CAPTCHA image and compute the exact integer result. "
@@ -241,50 +227,45 @@ def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
         )
         return vlm.ask_image(preprocess_for_ocr(img), prompt)
 
-    plain_prompt = (
-        "Transcribe the exact characters or word shown in this CAPTCHA image. "
-        "Ignore noise lines and small icons in the corners. "
-        'Return ONLY valid JSON matching schema: {"answer": "<str>"}'
-    )
-    soft, n_chars = _isolate_dark_text(img)
+    frames = frames or [img]
+    isolated = [_isolate_dark_text(f) for f in frames]
+    counts = [n for _, n in isolated if 3 <= n <= 12]
+    n_chars = max(set(counts), key=counts.count) if counts else 0
 
-    # Mai multe variante (imagine + prompt) in paralel; raspunsurile devin candidati pentru reincercari
+    def make_prompt(amount: str) -> str:
+        return (
+            f"This CAPTCHA image shows {amount} wavy UPPERCASE letters or digits, not a real word. "
+            "Transcribe them left to right. Ignore colored lines and corner icons. "
+            'Return ONLY valid JSON: {"answer": "<str>"}'
+        )
+
+    plain = make_prompt("a random sequence of")
     variants: list[tuple[Image.Image, str]] = []
-    if soft is not None:
-        if 3 <= n_chars <= 10:
-            counted_prompt = (
-                f"This CAPTCHA image contains exactly {n_chars} wavy, distorted characters "
-                "(letters A-Z or digits). Transcribe them left to right. "
-                "Ignore background lines and corner icons. "
-                'Return ONLY valid JSON: {"answer": "<str>"}'
-            )
-            variants.append((soft, counted_prompt))
-            variants.append((img, counted_prompt))
-        variants.append((soft, plain_prompt))
-    variants.append((img, plain_prompt))
-    variants.append((preprocess_for_ocr(img), plain_prompt))
+    for frame, (soft, _) in zip(frames, isolated):
+        for im in (frame, soft):
+            if im is None:
+                continue
+            variants.append((im, plain))
+            if n_chars:
+                variants.append((im, make_prompt(f"exactly {n_chars}")))
 
     def read(item: tuple[Image.Image, str]) -> str:
         try:
             res = vlm.ask_image(item[0], item[1], max_tokens=60)
-        except Exception:
+        except Exception as e:
+            print(f"  [!] Citire VLM esuata: {e}")
             return ""
-        return re.sub(r"\s+", "", str(res.get("answer", "")))
+        return re.sub(r"[^A-Z0-9]", "", str(res.get("answer", "")).upper())
 
-    with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+    with ThreadPoolExecutor(max_workers=min(16, len(variants))) as pool:
         answers = [a for a in pool.map(read, variants) if a]
     if not answers:
         return {"answer": "", "candidates": []}
 
-    # Ordonam: intai raspunsurile cu lungimea corecta, apoi cele mai votate, apoi ordinea variantelor
-    unique = list(dict.fromkeys(answers))
-    unique.sort(key=lambda a: (
-        0 if (n_chars and len(a) == n_chars) else 1,
-        -sum(1 for x in answers if x.upper() == a.upper()),
-        answers.index(a),
-    ))
-    candidates = _expand_candidates(unique, answers)
-    return {"answer": candidates[0], "candidates": candidates, "n_chars": n_chars}
+    lengths = [len(a) for a in answers]
+    length = n_chars if n_chars in lengths else max(set(lengths), key=lengths.count)
+    candidates = _rank_by_votes(answers, length)
+    return {"answer": candidates[0], "candidates": candidates, "n_chars": n_chars, "readings": answers}
 
 
 def solve_slider_opencv(bg_img: Image.Image, piece_img: Image.Image) -> int:

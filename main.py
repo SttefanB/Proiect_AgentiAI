@@ -80,6 +80,44 @@ def find_text_input(dom_elements: list[dict]) -> dict | None:
     return None
 
 
+def find_submit_button(dom_elements: list[dict]) -> dict | None:
+    for el in dom_elements:
+        if (el.get("tag") == "button" or el.get("type") in ("button", "submit")) and re.fullmatch(
+            r"(verify|submit|check)", el.get("text", "").strip(), re.I
+        ):
+            return el
+    return None
+
+
+def locate_text_captcha(
+    dom_elements: list[dict], text_input: dict, submit: dict | None, vlm_bbox: list | None
+) -> list[int]:
+    """Zona imaginii de deasupra campului de text: din DOM, altfel bbox-ul VLM daca e plauzibil, altfel geometric."""
+    ix1, iy1, ix2, _ = text_input["bbox"]
+    right = max(ix2, submit["bbox"][2]) if submit else ix2
+    images = [
+        el["bbox"] for el in dom_elements
+        if el["tag"] in ("img", "canvas")
+        and el["bbox"][2] - el["bbox"][0] >= 100 and el["bbox"][3] - el["bbox"][1] >= 40
+        and el["bbox"][3] <= iy1 + 5 and el["bbox"][0] < right and el["bbox"][2] > ix1
+    ]
+    if images:
+        return max(images, key=lambda b: b[3])  # cea mai apropiata de camp
+
+    width = right - ix1
+    if vlm_bbox and len(vlm_bbox) == 4:
+        x1, y1, x2, y2 = [int(v) for v in vlm_bbox]
+        if y2 <= iy1 + 5 and y2 - y1 >= 60 and x1 <= ix1 + 0.1 * width and x2 >= right - 0.1 * width:
+            return [x1, y1, x2, y2]
+    bottom = iy1 - 8
+    return [ix1, max(0, int(bottom - 0.375 * width)), right, bottom]
+
+
+def get_level(page_text: str) -> str:
+    m = re.search(r"level\s*\d+", page_text, re.I)
+    return re.sub(r"\s+", " ", m.group(0)).lower() if m else ""
+
+
 def same_captcha(before: Image.Image, after: Image.Image, min_corr: float = 0.85) -> bool:
     """True daca cele doua decupaje arata acelasi CAPTCHA (tolerant la mici animatii/miscari)."""
     a = np.asarray(before.convert("L").resize((64, 24)), dtype=np.float32).ravel()
@@ -278,6 +316,7 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
 
     history: list[str] = []
     tried_answers: set[str] = set()  # raspunsuri text deja incercate (resetat la alt tip de CAPTCHA)
+    last_level = ""
     done_streak = 0  # Cere 2 confirmari consecutive ca sa nu se opreasca intre doua niveluri
 
     try:
@@ -334,6 +373,21 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
 
             if action == "solve_captcha":
                 captcha_img = None
+                level = get_level(page_text)
+                if level != last_level:
+                    tried_answers.clear()
+                    last_level = level
+
+                # Camp de text in pagina -> raspuns tastat: coordonatele vin din DOM, nu estimate de VLM
+                text_input = find_text_input(dom_elements)
+                if text_input and not decision.get("is_text_only", False):
+                    submit = find_submit_button(dom_elements)
+                    decision["captcha_bbox"] = locate_text_captcha(
+                        dom_elements, text_input, submit, decision.get("captcha_bbox")
+                    )
+                    decision["input_point"] = text_input["center"]
+                    if submit:
+                        decision["submit_point"] = submit["center"]
                 bbox = decision.get("captcha_bbox")
                 if not decision.get("is_text_only", False) and bbox and len(bbox) == 4:
                     x1, y1, x2, y2 = [int(v) for v in bbox]
@@ -346,12 +400,14 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
                 gr, gc = decision.get("grid_rows"), decision.get("grid_cols")
                 grid_size = (int(gr), int(gc)) if gr and gc else None
 
-                # Camp de text in pagina -> raspuns tastat: ignoram grila "vazuta" de VLM
-                # si folosim coordonatele exacte din DOM in locul celor estimate
-                text_input = find_text_input(dom_elements)
+                # Textul poate fi animat: cateva cadre diferite dau citiri independente
+                frames = None
                 if text_input and captcha_img is not None:
                     grid_size = None
-                    decision["input_point"] = text_input["center"]
+                    frames = [captcha_img]
+                    for gap_ms in (500, 800, 1100, 700):  # intervale inegale, ca sa nu prindem aceeasi faza
+                        nav.page.wait_for_timeout(gap_ms)
+                        frames.append(nav.screenshot().crop((x1, y1, x2, y2)))
 
                 result = orch.dispatch(
                     img=captcha_img,
@@ -359,6 +415,7 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
                     page_text=page_text,
                     grid_size=grid_size,
                     has_text_input=text_input is not None,
+                    frames=frames,
                 )
 
                 # La reincercari pe acelasi nivel nu retastam un raspuns deja respins
@@ -386,13 +443,17 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
                         now_img = nav.screenshot()
                         if not find_text_input(extract_dom_elements(nav.page)):
                             break
-                        if not same_captcha(captcha_img, now_img.crop(box)):
+                        # Imaginea se unduieste, deci comparam nivelul; imaginea doar daca pagina nu are nivel
+                        if level:
+                            if get_level(nav.get_page_text()) != level:
+                                break
+                        elif not same_captcha(captcha_img, now_img.crop(box)):
                             break
                         tried_answers.add(cand.upper())
                         sol["answer"] = cand
                         print(f"  [Retry] '{cand}' (raspunsul anterior a fost respins)")
                         summary = execute_captcha_solution(nav, now_img, step, decision, result)
-                        nav.page.wait_for_timeout(1800)
+                        nav.page.wait_for_timeout(500)
 
                 history.append(f"Step {step}: {summary}")
                 continue

@@ -27,6 +27,7 @@ class CaptchaOrchestrator:
         piece_img: Image.Image | None = None,
         grid_size: tuple[int, int] | None = None,
         has_text_input: bool = False,
+        frames: list[Image.Image] | None = None,
     ) -> dict:
         if img is None:
             return {
@@ -51,7 +52,7 @@ class CaptchaOrchestrator:
             return {"prediction": pred, "solution": solution}
 
         if agent == "normal":
-            solution = solve_normal(img, label, self.vlm)
+            solution = solve_normal(img, label, self.vlm, frames=frames)
         elif agent == "slider":
             if piece_img is not None:
                 solution = {"dx": solve_slider_opencv(img, piece_img), "method": "opencv"}
