@@ -181,6 +181,57 @@ def _isolate_dark_text(img: Image.Image) -> tuple[Image.Image | None, int]:
     return Image.fromarray(soft).convert("RGB"), chars
 
 
+# Caractere pe care VLM-ul le incurca des in fonturi distorsionate (in ordinea probabilitatii)
+_CONFUSABLE = {
+    "O": "D0QCU", "D": "O0BP", "0": "ODQ", "Q": "O0G", "C": "GO", "G": "C6Q", "U": "VO",
+    "S": "5Z8", "Z": "S27", "5": "S", "2": "Z", "8": "BS", "B": "8DRE", "3": "B8",
+    "I": "L1TJ", "L": "I1", "1": "IL7", "T": "I7F", "7": "T1Z", "J": "I",
+    "F": "EPT", "E": "FB", "P": "RFD", "R": "PKA", "K": "RX", "X": "KY", "Y": "VX", "V": "UYW",
+    "N": "MHW", "M": "NW", "W": "MNV", "H": "NAM", "A": "RH4", "4": "A", "6": "GB", "9": "GQ",
+}
+
+
+def _expand_candidates(ranked: list[str], answers: list[str], limit: int = 40) -> list[str]:
+    """Adauga variante pentru literele nesigure, pornind de la cea mai buna citire.
+
+    O pozitie e nesigura daca citirile VLM-ului nu sunt de acord acolo; alternativele vin intai din
+    citirile insesi, apoi din tabelul de caractere usor de confundat (ex: O <-> D).
+    """
+    base = ranked[0]
+    same_len = [a for a in answers if len(a) == len(base)]
+
+    # Pentru fiecare pozitie: literele vazute de celelalte citiri si cat de des au contrazis baza
+    seen_alts: list[list[str]] = []
+    disagreement: list[int] = []
+    for i, ch in enumerate(base):
+        others = [a[i] for a in same_len if a[i].upper() != ch.upper()]
+        by_votes = sorted(dict.fromkeys(others), key=lambda c: -others.count(c))
+        seen_alts.append(by_votes)
+        disagreement.append(len(others))
+
+    def swap(text: str, i: int, alt: str) -> str:
+        return text[:i] + (alt.lower() if text[i].islower() else alt) + text[i + 1:]
+
+    positions = sorted(range(len(base)), key=lambda i: -disagreement[i])  # cele mai nesigure intai
+    out = list(ranked[:1])
+
+    # 1. O singura litera inlocuita cu ce au vazut celelalte citiri
+    for i in positions:
+        out += [swap(base, i, alt) for alt in seen_alts[i]]
+    # 2. Restul citirilor brute
+    out += ranked[1:]
+    # 3. O singura litera inlocuita cu un caracter usor de confundat (prima alternativa peste tot, apoi a doua...)
+    table = [_CONFUSABLE.get(ch.upper(), "") for ch in base]
+    for rank in range(max((len(t) for t in table), default=0)):
+        out += [swap(base, i, table[i][rank]) for i in positions if rank < len(table[i])]
+    # 4. Doua litere inlocuite simultan cu ce au vazut celelalte citiri
+    for n, i in enumerate(positions):
+        for j in positions[n + 1:]:
+            out += [swap(swap(base, i, a), j, b) for a in seen_alts[i] for b in seen_alts[j]]
+
+    return list(dict.fromkeys(out))[:limit]
+
+
 def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
     """Solver dedicat pentru classic character, distorted-word si arithmetic-character."""
     if "arithmetic" in label:
@@ -232,7 +283,8 @@ def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
         -sum(1 for x in answers if x.upper() == a.upper()),
         answers.index(a),
     ))
-    return {"answer": unique[0], "candidates": unique, "n_chars": n_chars}
+    candidates = _expand_candidates(unique, answers)
+    return {"answer": candidates[0], "candidates": candidates, "n_chars": n_chars}
 
 
 def solve_slider_opencv(bg_img: Image.Image, piece_img: Image.Image) -> int:

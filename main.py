@@ -3,6 +3,7 @@ import json
 import re
 import sys
 from pathlib import Path
+import numpy as np
 from PIL import Image, ImageDraw
 
 from navigator import BrowserNavigator
@@ -77,6 +78,15 @@ def find_text_input(dom_elements: list[dict]) -> dict | None:
         ):
             return el
     return None
+
+
+def same_captcha(before: Image.Image, after: Image.Image, min_corr: float = 0.85) -> bool:
+    """True daca cele doua decupaje arata acelasi CAPTCHA (tolerant la mici animatii/miscari)."""
+    a = np.asarray(before.convert("L").resize((64, 24)), dtype=np.float32).ravel()
+    b = np.asarray(after.convert("L").resize((64, 24)), dtype=np.float32).ravel()
+    if a.std() < 1e-3 or b.std() < 1e-3:
+        return False
+    return float(np.corrcoef(a, b)[0, 1]) >= min_corr
 
 
 def try_click_submit_dom(page) -> bool:
@@ -364,8 +374,27 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
                 print("  [Solve]  ", result["solution"])
 
                 summary = execute_captcha_solution(nav, full_img, step, decision, result)
-                history.append(f"Step {step}: {summary}")
                 nav.page.wait_for_timeout(1800)
+
+                # Raspuns respins si acelasi CAPTCHA inca pe ecran -> tastam direct urmatorul candidat,
+                # fara sa mai intrebam VLM-ul (un pas complet per candidat ar fi mult mai lent)
+                if result["prediction"]["agent"] == "normal" and captcha_img is not None:
+                    box = (x1, y1, x2, y2)
+                    for cand in sol.get("candidates", []):
+                        if cand.upper() in tried_answers:
+                            continue
+                        now_img = nav.screenshot()
+                        if not find_text_input(extract_dom_elements(nav.page)):
+                            break
+                        if not same_captcha(captcha_img, now_img.crop(box)):
+                            break
+                        tried_answers.add(cand.upper())
+                        sol["answer"] = cand
+                        print(f"  [Retry] '{cand}' (raspunsul anterior a fost respins)")
+                        summary = execute_captcha_solution(nav, now_img, step, decision, result)
+                        nav.page.wait_for_timeout(1800)
+
+                history.append(f"Step {step}: {summary}")
                 continue
 
             print("  [!] Actiune necunoscuta:", decision)
