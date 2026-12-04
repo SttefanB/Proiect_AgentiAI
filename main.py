@@ -69,6 +69,16 @@ def extract_dom_elements(page) -> list[dict]:
         return []
 
 
+def find_text_input(dom_elements: list[dict]) -> dict | None:
+    """Primul camp de text vizibil din pagina (semn ca raspunsul CAPTCHA se tasteaza)."""
+    for el in dom_elements:
+        if el.get("tag") == "textarea" or (
+            el.get("tag") == "input" and (el.get("type") or "text").lower() in ("text", "search")
+        ):
+            return el
+    return None
+
+
 def try_click_submit_dom(page) -> bool:
     """Apasa butonul Verify/Submit direct prin DOM (cu scroll automat daca e sub ecran)."""
     pattern = re.compile(r"^\s*(verify|submit|check|next|skip|continue)\s*$", re.I)
@@ -257,6 +267,7 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
     nav.start()
 
     history: list[str] = []
+    tried_answers: set[str] = set()  # raspunsuri text deja incercate (resetat la alt tip de CAPTCHA)
     done_streak = 0  # Cere 2 confirmari consecutive ca sa nu se opreasca intre doua niveluri
 
     try:
@@ -325,12 +336,30 @@ def run_agent(url: str, max_steps: int = 100, headless: bool = False) -> bool:
                 gr, gc = decision.get("grid_rows"), decision.get("grid_cols")
                 grid_size = (int(gr), int(gc)) if gr and gc else None
 
+                # Camp de text in pagina -> raspuns tastat: ignoram grila "vazuta" de VLM
+                # si folosim coordonatele exacte din DOM in locul celor estimate
+                text_input = find_text_input(dom_elements)
+                if text_input and captcha_img is not None:
+                    grid_size = None
+                    decision["input_point"] = text_input["center"]
+
                 result = orch.dispatch(
                     img=captcha_img,
                     instruction=decision.get("instruction", ""),
                     page_text=page_text,
                     grid_size=grid_size,
+                    has_text_input=text_input is not None,
                 )
+
+                # La reincercari pe acelasi nivel nu retastam un raspuns deja respins
+                sol = result["solution"]
+                if result["prediction"]["agent"] == "normal" and sol.get("candidates"):
+                    fresh = [c for c in sol["candidates"] if c.upper() not in tried_answers]
+                    if fresh:
+                        sol["answer"] = fresh[0]
+                    tried_answers.add(str(sol["answer"]).upper())
+                else:
+                    tried_answers.clear()
                 print("  [Predict]", result["prediction"])
                 print("  [Solve]  ", result["solution"])
 

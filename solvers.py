@@ -1,6 +1,8 @@
 # solvers.py
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
+
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -153,20 +155,84 @@ def solve_click(
     return vlm.ask_image(img, prompt, max_tokens=300)
 
 
+def _isolate_dark_text(img: Image.Image) -> tuple[Image.Image | None, int]:
+    """Sterge liniile colorate din fundal (pastreaza doar cerneala inchisa) si numara caracterele.
+
+    Returneaza (imagine curatata, nr. caractere) sau (None, 0) daca imaginea nu are text inchis pe fond deschis.
+    """
+    arr = np.array(img.convert("RGB"))
+    h, w = arr.shape[:2]
+    brightest = arr.max(axis=2)  # liniile colorate au macar un canal luminos; cerneala neagra nu
+    ink = (brightest < 90).astype(np.uint8) * 255
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    coverage = float(ink.mean()) / 255.0
+    if not 0.03 <= coverage <= 0.6:
+        return None, 0
+
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    chars = sum(
+        1 for i in range(1, n)
+        if stats[i, cv2.CC_STAT_HEIGHT] > 0.3 * h and stats[i, cv2.CC_STAT_AREA] > 0.004 * h * w
+    )
+
+    # Rampa lina (nu binarizare dura), ca literele sa ramana netede pentru VLM
+    soft = np.clip((brightest.astype(np.float32) - 60.0) / 80.0, 0.0, 1.0) * 255.0
+    soft = cv2.GaussianBlur(soft.astype(np.uint8), (3, 3), 0)
+    return Image.fromarray(soft).convert("RGB"), chars
+
+
 def solve_normal(img: Image.Image, label: str, vlm: VLMClient) -> dict:
     """Solver dedicat pentru classic character, distorted-word si arithmetic-character."""
-    clean = preprocess_for_ocr(img)
     if "arithmetic" in label:
         prompt = (
             "Read the math expression in this CAPTCHA image and compute the exact integer result. "
             'Return ONLY valid JSON matching schema: {"expression": "<str>", "answer": "<int_str>"}'
         )
-    else:
-        prompt = (
-            "Transcribe the exact characters or word shown in this CAPTCHA image. Ignore noise lines. "
-            'Return ONLY valid JSON matching schema: {"answer": "<str>"}'
-        )
-    return vlm.ask_image(clean, prompt)
+        return vlm.ask_image(preprocess_for_ocr(img), prompt)
+
+    plain_prompt = (
+        "Transcribe the exact characters or word shown in this CAPTCHA image. "
+        "Ignore noise lines and small icons in the corners. "
+        'Return ONLY valid JSON matching schema: {"answer": "<str>"}'
+    )
+    soft, n_chars = _isolate_dark_text(img)
+
+    # Mai multe variante (imagine + prompt) in paralel; raspunsurile devin candidati pentru reincercari
+    variants: list[tuple[Image.Image, str]] = []
+    if soft is not None:
+        if 3 <= n_chars <= 10:
+            counted_prompt = (
+                f"This CAPTCHA image contains exactly {n_chars} wavy, distorted characters "
+                "(letters A-Z or digits). Transcribe them left to right. "
+                "Ignore background lines and corner icons. "
+                'Return ONLY valid JSON: {"answer": "<str>"}'
+            )
+            variants.append((soft, counted_prompt))
+            variants.append((img, counted_prompt))
+        variants.append((soft, plain_prompt))
+    variants.append((img, plain_prompt))
+    variants.append((preprocess_for_ocr(img), plain_prompt))
+
+    def read(item: tuple[Image.Image, str]) -> str:
+        try:
+            res = vlm.ask_image(item[0], item[1], max_tokens=60)
+        except Exception:
+            return ""
+        return re.sub(r"\s+", "", str(res.get("answer", "")))
+
+    with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+        answers = [a for a in pool.map(read, variants) if a]
+    if not answers:
+        return {"answer": "", "candidates": []}
+
+    # Ordonam: intai raspunsurile cu lungimea corecta, apoi cele mai votate, apoi ordinea variantelor
+    unique = list(dict.fromkeys(answers))
+    unique.sort(key=lambda a: (
+        0 if (n_chars and len(a) == n_chars) else 1,
+        -sum(1 for x in answers if x.upper() == a.upper()),
+        answers.index(a),
+    ))
+    return {"answer": unique[0], "candidates": unique, "n_chars": n_chars}
 
 
 def solve_slider_opencv(bg_img: Image.Image, piece_img: Image.Image) -> int:

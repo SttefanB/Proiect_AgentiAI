@@ -26,6 +26,7 @@ class CaptchaOrchestrator:
         page_text: str = "",
         piece_img: Image.Image | None = None,
         grid_size: tuple[int, int] | None = None,
+        has_text_input: bool = False,
     ) -> dict:
         if img is None:
             return {
@@ -36,6 +37,12 @@ class CaptchaOrchestrator:
         pred = self.classifier.predict(img)
         agent = pred["agent"]
         label = pred["label"]
+
+        # Un camp de text pe pagina inseamna ca raspunsul se tasteaza: nu e grila, orice ar crede VLM-ul
+        if has_text_input:
+            grid_size = None
+            if agent != "normal":
+                agent = pred["agent"] = "normal"
 
         # Daca pagina are explicit o grila NxM (ex: 4x4), rutam sigur in solve_click
         if grid_size is not None and grid_size[0] >= 2 and grid_size[1] >= 2:
